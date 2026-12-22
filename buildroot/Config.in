@@ -1,0 +1,2 @@
+source "$BR2_EXTERNAL_OOZE_PATH/package/gooey/Config.in"
+source "$BR2_EXTERNAL_OOZE_PATH/package/ooze/Config.in"

@@ -1,0 +1,6 @@
+config BR2_PACKAGE_GOOEY
+	bool
+	help
+	  Gooey source, compiled into the Ooze shell.
+
+	  https://github.com/duanebester/gooey

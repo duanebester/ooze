@@ -1,0 +1,30 @@
+Link D-Bus only for the Wayland backends
+
+Only the Wayland file dialog uses it. The framebuffer backend does not.
+
+--- a/build.zig
++++ b/build.zig
+@@ -1969,7 +1969,6 @@
+     mod.linkSystemLibrary("harfbuzz", .{});
+     mod.linkSystemLibrary("fontconfig", .{});
+     mod.linkSystemLibrary("png", .{});
+-    mod.linkSystemLibrary("dbus-1", .{});
+     mod.link_libc = true;
+ }
+ 
+@@ -1980,7 +1979,6 @@
+     mod.linkSystemLibrary("harfbuzz", .{});
+     mod.linkSystemLibrary("fontconfig", .{});
+     mod.linkSystemLibrary("png", .{});
+-    mod.linkSystemLibrary("dbus-1", .{});
+     mod.link_libc = true;
+ }
+ 
+@@ -1998,6 +1996,7 @@
+ fn linkWaylandLibraries(mod: *std.Build.Module) void {
+     mod.linkSystemLibrary("wayland-client", .{});
+     mod.linkSystemLibrary("wayland-cursor", .{});
++    mod.linkSystemLibrary("dbus-1", .{});
+ }
+ 
+ const GoldensWiring = struct {

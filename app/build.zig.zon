@@ -1,0 +1,13 @@
+.{
+    .name = .ooze,
+    .fingerprint = 0xe982b0ff454e6c55,
+    .version = "0.1.0",
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{
+        .gooey = .{
+            .url = "https://github.com/duanebester/gooey/archive/8ef2587163accb0b2ecdd604cdc336cd8cd464a3.tar.gz",
+            .hash = "gooey-0.7.4-uPBZ7nMxdgAJ5CeqQ-23XaP4PcoYfDQkLHHB0Pxvuwo2",
+        },
+    },
+    .paths = .{ "build.zig", "build.zig.zon", "src" },
+}
