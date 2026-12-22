@@ -48,6 +48,9 @@ comptime {
     assert(session_mod.window_bytes_max * 4 <= 1024 * 1024);
 }
 
+/// Closes a request that never got an answer. prompt.md tells the model what it means.
+const no_answer = "[no answer: this request was stopped or failed]";
+
 const Agent = struct {
     io: Io,
     /// `request_memory`, reset after each request.
@@ -186,7 +189,14 @@ fn begin_turn(agent: *const Agent, request: []const u8) !enum { ready, stopped }
     const pending = try agent.session.pending(agent.io, agent.arena);
     if (std.mem.cutPrefix(u8, request, protocol.ask_prefix)) |text| {
         assert(text.len <= protocol.ask_bytes_max);
-        if (pending) |*call| try agent.answer_call(call.id, "[not run: the person moved on]");
+        if (pending) |*call| {
+            try agent.answer_call(call.id, "[not run: the person moved on]");
+        } else {
+            // Otherwise the model sees an open request and answers it along with this one.
+            if (try agent.session.unanswered(agent.io, agent.arena)) {
+                try agent.append(&.{ .role = .assistant, .content = no_answer });
+            }
+        }
         const content = try valid_utf8(agent.arena, text);
         try agent.append(&.{ .role = .user, .content = content });
         return .ready;
@@ -520,6 +530,99 @@ test "a call with a wrong name or broken arguments is refused" {
     };
     for (&calls) |*call| {
         try std.testing.expect(try problem_with(arena.allocator(), call) != null);
+    }
+}
+
+// Goal: a new request closes one that was stopped or failed, so the model does not take it up
+// again, and leaves an answered one alone. Method: end a turn in each way, then ask again.
+test "asking again closes a request that got no answer" {
+    const io = std.testing.io;
+    const call: session_mod.ToolCall = .{
+        .id = "a",
+        .function = .{ .name = model.tool_name, .arguments = "{}" },
+    };
+    const output: session_mod.Message = .{ .role = .tool, .tool_call_id = "a", .content = "ok" };
+    const cases = [_]struct { rest: []const session_mod.Message, closing: ?[]const u8 }{
+        .{ .rest = &.{}, .closing = no_answer },
+        .{
+            .rest = &.{ .{ .role = .assistant, .tool_calls = &.{call} }, output },
+            .closing = no_answer,
+        },
+        .{ .rest = &.{.{ .role = .assistant, .content = "hi" }}, .closing = null },
+        .{
+            .rest = &.{.{ .role = .assistant, .tool_calls = &.{call} }},
+            .closing = "[not run: the person moved on]",
+        },
+    };
+    for (cases) |case| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+        defer arena.deinit();
+        var session = try Session.open(io, arena.allocator(), tmp.dir, "log");
+        defer session.file.close(io);
+        const agent: Agent = .{
+            .io = io,
+            .arena = arena.allocator(),
+            .session = &session,
+            .model_url = null,
+            .stream = undefined, // Recording a request sends nothing.
+        };
+
+        try std.testing.expectEqual(.ready, try begin_turn(&agent, "ask first"));
+        for (case.rest) |*message| try agent.append(message);
+        try std.testing.expectEqual(.ready, try begin_turn(&agent, "ask second"));
+
+        const window = try session.window(io, arena.allocator());
+        var lines = std.mem.tokenizeScalar(u8, window, '\n');
+        const kept_count = 1 + case.rest.len;
+        for (0..kept_count) |_| _ = lines.next().?;
+        if (case.closing) |closing| {
+            try std.testing.expect(std.mem.containsAtLeast(u8, lines.next().?, 1, closing));
+        }
+        const second = "{\"role\":\"user\",\"content\":\"second\"}";
+        try std.testing.expectEqualStrings(second, lines.next().?);
+        try std.testing.expectEqual(null, lines.next());
+    }
+}
+
+// Goal: a task too long for the model does not block the next one. Method: outgrow the window
+// with one turn, ending it in each way, then ask for something new.
+test "asking for something new works after a task that was too long" {
+    const io = std.testing.io;
+    const half: [session_mod.window_bytes_max / 2]u8 = @splat('a');
+    const call: session_mod.ToolCall = .{
+        .id = "a",
+        .function = .{ .name = model.tool_name, .arguments = "{}" },
+    };
+    const endings = [_]session_mod.Message{
+        .{ .role = .assistant, .content = "done" },
+        .{ .role = .assistant, .tool_calls = &.{call} },
+        .{ .role = .tool, .tool_call_id = "a", .content = "ok" },
+    };
+    for (&endings) |*ending| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+        defer arena.deinit();
+        var session = try Session.open(io, arena.allocator(), tmp.dir, "log");
+        defer session.file.close(io);
+        const agent: Agent = .{
+            .io = io,
+            .arena = arena.allocator(),
+            .session = &session,
+            .model_url = null,
+            .stream = undefined, // Recording a request sends nothing.
+        };
+
+        try std.testing.expectEqual(.ready, try begin_turn(&agent, "ask long"));
+        for (0..2) |_| try agent.append(&.{ .role = .assistant, .content = &half });
+        try agent.append(ending);
+        try std.testing.expectError(error.TaskTooLong, session.window(io, arena.allocator()));
+
+        try std.testing.expectEqual(.ready, try begin_turn(&agent, "ask new"));
+        const window = try session.window(io, arena.allocator());
+        try std.testing.expectEqualStrings("{\"role\":\"user\",\"content\":\"new\"}\n", window);
     }
 }
 

@@ -110,11 +110,31 @@ pub const Session = struct {
 
     /// The call that ends the log is the one still waiting for approval.
     pub fn pending(self: *const Session, io: Io, arena: Allocator) !?ToolCall {
-        const messages = try self.last_turn(io, arena);
-        if (messages.len == 0) return null;
-        const calls = messages[messages.len - 1].tool_calls orelse return null;
+        const last = try self.last_message(io, arena) orelse return null;
+        const calls = last.tool_calls orelse return null;
         assert(calls.len == 1);
         return calls[0];
+    }
+
+    /// Whether the last request ended without an answer, because the person stopped it, it
+    /// failed or the power went out. A call waiting for approval also counts.
+    pub fn unanswered(self: *const Session, io: Io, arena: Allocator) !bool {
+        const last = try self.last_message(io, arena) orelse return false;
+        if (last.role != .assistant) return true;
+        return last.tool_calls != null;
+    }
+
+    /// Unlike `last_turn`, this works when the turn has outgrown the window, so the person can
+    /// still move on to something new.
+    fn last_message(self: *const Session, io: Io, arena: Allocator) !?Message {
+        const lines = try self.read_tail(io, arena);
+        if (lines.len == 0) return null;
+        // `append` limits a line to the window, so the last one is always here in full.
+        assert(lines[lines.len - 1] == '\n');
+        const body = lines[0 .. lines.len - 1];
+        const start = if (std.mem.findScalarLast(u8, body, '\n')) |index| index + 1 else 0;
+        assert(start < body.len);
+        return try std.json.parseFromSliceLeaky(Message, arena, body[start..], .{});
     }
 
     fn read_tail(self: *const Session, io: Io, arena: Allocator) ![]const u8 {

@@ -10,6 +10,8 @@ Call `run_command` when you need to look something up on the device or change it
 - Keep each command short enough to read at a glance. Use only what the request needs.
 - If the person denies a command, do not propose it again. Offer something else or ask what they want.
 
+`[no answer: ...]` in the conversation closes a request that was stopped or failed. Never write it yourself, and do not return to that request unless the person brings it up.
+
 Write nothing before a call. Put the explanation in its `reason`.
 
 # Answers
