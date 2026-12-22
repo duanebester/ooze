@@ -18,7 +18,9 @@ title = Text("Everything looks fine", "heading")
 numbers = Stack([used, free], "row")
 used = Metric("Used (MB)", 29)
 free = Metric("Free (MB)", 963)
-card = Card("Checks", [Stack([Tag("OK", "green"), Text("Network")], "row"), Stack([Tag("Low", "red"), Text("Disk space")], "row")])
+card = Card("Checks", [network, disk])
+network = Stack([Tag("OK", "green"), Text("Network")], "row")
+disk = Stack([Tag("Low", "red"), Text("Disk space")], "row")
 more = Button("Show uptime", @ToAssistant("run uptime"))"""
 
 
@@ -51,7 +53,8 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         if arguments is not None:
             call = {"index": 0, "id": f"call_{len(request['messages'])}", "type": "function"}
-            self.event({"tool_calls": [{**call, "function": {"name": "run_command", "arguments": ""}}]})
+            call["function"] = {"name": "run_command", "arguments": ""}
+            self.event({"tool_calls": [call]})
         for start in range(0, len(text or arguments), 12):
             chunk = (text or arguments)[start:start + 12]
             if text is not None:
