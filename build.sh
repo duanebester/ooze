@@ -1,6 +1,6 @@
 #!/bin/sh
 # Tests the code, then builds out/Image and out/rootfs.ext4. Replacing rootfs.ext4
-# erases the saved session.
+# erases the saved session and the pinned screen.
 # Downloads and build state stay in the ooze-build Docker volume.
 set -eu
 cd "$(dirname "$0")"

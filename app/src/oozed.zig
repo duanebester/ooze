@@ -2,13 +2,16 @@
 //! it, and gives the model the output. See protocol.zig for the exchange with the shell.
 //!
 //! oozed runs as root so that only root can reach its socket and session. Commands run as
-//! `agent`, so a command cannot approve another one or rewrite the conversation.
+//! `agent`, so a command cannot approve another one or rewrite the conversation. pin.zig
+//! keeps the pinned screen up to date on a second thread.
 //!
 //! oozed serves one request at a time from `request_memory`, which is reserved at startup.
 //! The exception is std.Io, which briefly allocates two small tasks and one argument list
 //! per request from the process allocator and offers no way to reserve them.
 const std = @import("std");
+const command = @import("command.zig");
 const model = @import("model.zig");
+const pin = @import("pin.zig");
 const protocol = @import("protocol.zig");
 const session_mod = @import("session.zig");
 
@@ -17,33 +20,30 @@ const Allocator = std.mem.Allocator;
 const Frame = protocol.Frame;
 const Session = session_mod.Session;
 const assert = std.debug.assert;
-const linux = std.os.linux;
-const posix = std.posix;
 
-const session_path = "/var/lib/ooze/session.jsonl";
-const workspace_path = "/var/lib/ooze/workspace";
-/// The `agent` user and group. Keep in step with OOZE_USERS in ooze.mk.
-const agent_id: u32 = 1000;
-/// The end of a command's output, which is what the model gets.
-const output_bytes_kept: u32 = 8 * 1024;
-const output_read_bytes_max: u32 = 4096;
+/// Holds the conversation and the pinned screen. Only root can list or change it.
+const state_path = "/var/lib/ooze";
+const session_name = "session.jsonl";
+/// The person watches the command and can stop it, so it has no time limit.
+const command_limits: command.Limits = .{
+    .output_bytes_max = protocol.output_bytes_max,
+    .time_ms_max = null,
+};
 /// How often the model may propose something unusable before the turn fails.
 const attempt_count_max: u32 = 3;
 
 /// One attempt reads the conversation (96 KiB), encodes it again (112 KiB), streams the answer
-/// (about 250 KiB of buffers) and saves up to three lines (96 KiB each): under 1 MiB. The rest is
+/// (about 280 KiB of buffers) and saves up to three lines (96 KiB each): under 1 MiB. The rest is
 /// for the command that came before. Untouched pages cost nothing.
 const request_memory_bytes_max: u32 = (attempt_count_max + 1) * 1024 * 1024;
 var request_memory: [request_memory_bytes_max]u8 = undefined;
 
 comptime {
-    // Root must not run the commands.
-    assert(agent_id != 0);
     assert(attempt_count_max > 0);
     // Linux limits a socket path to 107 bytes and a terminator.
     assert(protocol.socket_path.len <= 107);
-    assert(output_bytes_kept < protocol.output_bytes_max);
-    assert(output_read_bytes_max <= output_bytes_kept);
+    assert(protocol.pin_socket_path.len <= 107);
+    assert(command.output_bytes_kept < protocol.output_bytes_max);
     // What one attempt reads, at the very least, fits its share of memory.
     assert(session_mod.window_bytes_max * 4 <= 1024 * 1024);
 }
@@ -56,6 +56,7 @@ const Agent = struct {
     /// `request_memory`, reset after each request.
     arena: Allocator,
     session: *Session,
+    state_dir: Io.Dir,
     model_url: ?[]const u8,
     stream: Io.net.Stream,
 
@@ -72,6 +73,10 @@ const Agent = struct {
         try self.send(.reply, bytes);
     }
 
+    fn send_output(self: *const Agent, bytes: []const u8) anyerror!void {
+        try self.send(.output, bytes);
+    }
+
     fn append(self: *const Agent, message: *const session_mod.Message) !void {
         try self.session.append(self.io, self.arena, message);
     }
@@ -83,22 +88,29 @@ const Agent = struct {
     }
 };
 
-/// What the model fills in to propose a command.
-const Proposal = struct { reason: []const u8, command: []const u8 };
+/// What the model fills in to propose a command, or a screen to pin with the last two.
+const Proposal = struct {
+    reason: []const u8,
+    command: []const u8,
+    seconds: ?u32 = null,
+    screen: ?[]const u8 = null,
+};
 
 pub fn main(init: std.process.Init) !void {
     const io = init.io;
     const model_url = try read_model_url(io, init.arena.allocator());
-    Io.Dir.cwd().deleteFile(io, protocol.socket_path) catch |err| switch (err) {
-        error.FileNotFound => {},
-        else => return err,
-    };
-    const address = try Io.net.UnixAddress.init(protocol.socket_path);
-    var server = try address.listen(io, .{});
-    defer server.deinit(io);
+    // Syncing the directory needs a real handle, which iterating also does.
+    const state_dir = try Io.Dir.cwd().openDir(io, state_path, .{ .iterate = true });
+    defer state_dir.close(io);
 
     var arena: std.heap.FixedBufferAllocator = .init(&request_memory);
-    var session = try Session.open(io, arena.allocator(), Io.Dir.cwd(), session_path);
+    var session = try Session.open(io, arena.allocator(), state_dir, session_name);
+    var server = try listen(io, protocol.socket_path);
+    defer server.deinit(io);
+    // This thread and the pinned screen's both last until the process ends.
+    var pin_server = try listen(io, protocol.pin_socket_path);
+    const pin_thread = try std.Thread.spawn(.{}, pin.serve_all, .{ io, &pin_server, state_dir });
+    pin_thread.detach();
     // Each pass serves one request, whose memory, output and attempts are bounded.
     while (true) {
         arena.reset();
@@ -110,6 +122,7 @@ pub fn main(init: std.process.Init) !void {
             .io = io,
             .arena = arena.allocator(),
             .session = &session,
+            .state_dir = state_dir,
             .model_url = model_url,
             .stream = stream,
         };
@@ -122,6 +135,16 @@ pub fn main(init: std.process.Init) !void {
             };
         };
     }
+}
+
+fn listen(io: Io, path: []const u8) !Io.net.Server {
+    assert(path.len > 0);
+    Io.Dir.cwd().deleteFile(io, path) catch |err| switch (err) {
+        error.FileNotFound => {},
+        else => return err,
+    };
+    const address = try Io.net.UnixAddress.init(path);
+    return address.listen(io, .{});
 }
 
 /// The model server comes from the kernel command line: `ooze.model=http://host/v1`.
@@ -169,7 +192,7 @@ fn serve(agent: *const Agent) !void {
     assert(std.mem.findScalar(u8, request, '\n') == null);
 
     if (std.mem.eql(u8, request, protocol.history_request)) return send_history(agent);
-    if (try begin_turn(agent, request) == .stopped) return;
+    if (try begin_turn(agent, request) == .ended) return;
 
     const Event = union(enum) { hangup: void, turn: anyerror!void };
     var events: [2]Event = undefined;
@@ -184,8 +207,11 @@ fn serve(agent: *const Agent) !void {
     }
 }
 
+/// Whether the model has something to answer.
+const Turn = enum { ready, ended };
+
 /// Records what the person said or decided, and runs the command they approved.
-fn begin_turn(agent: *const Agent, request: []const u8) !enum { ready, stopped } {
+fn begin_turn(agent: *const Agent, request: []const u8) !Turn {
     const pending = try agent.session.pending(agent.io, agent.arena);
     if (std.mem.cutPrefix(u8, request, protocol.ask_prefix)) |text| {
         assert(text.len <= protocol.ask_bytes_max);
@@ -197,16 +223,13 @@ fn begin_turn(agent: *const Agent, request: []const u8) !enum { ready, stopped }
                 try agent.append(&.{ .role = .assistant, .content = no_answer });
             }
         }
-        const content = try valid_utf8(agent.arena, text);
+        const content = try command.valid_utf8(agent.arena, text);
         try agent.append(&.{ .role = .user, .content = content });
         return .ready;
     }
     if (std.mem.eql(u8, request, protocol.approve_request)) {
         const call = pending orelse return error.NothingPending;
-        return switch (try run_command(agent, &call)) {
-            .stopped => .stopped,
-            .exited, .flooded => .ready,
-        };
+        return run_call(agent, &call);
     }
     if (std.mem.eql(u8, request, protocol.deny_request)) {
         const call = pending orelse return error.NothingPending;
@@ -250,7 +273,6 @@ fn send_history(agent: *const Agent) !void {
 
 fn send_past_call(agent: *const Agent, call: *const session_mod.ToolCall, pending: bool) !void {
     assert(call.id.len > 0);
-    assert(std.mem.eql(u8, call.function.name, model.tool_name));
     if (pending) return send_proposal(agent, call);
     if (read_proposal(agent.arena, call.function.arguments)) |proposal| {
         try agent.send(.command, proposal.command);
@@ -261,12 +283,22 @@ fn send_past_call(agent: *const Agent, call: *const session_mod.ToolCall, pendin
     }
 }
 
+fn is_pin(call: *const session_mod.ToolCall) bool {
+    assert(call.function.name.len > 0);
+    return std.mem.eql(u8, call.function.name, model.pin_tool_name);
+}
+
 fn send_proposal(agent: *const Agent, call: *const session_mod.ToolCall) !void {
     const proposal = try read_proposal(agent.arena, call.function.arguments);
     assert(proposal.command.len > 0);
     assert(proposal.command.len <= protocol.command_bytes_max);
     const reason_len = @min(proposal.reason.len, protocol.reason_bytes_max);
     try agent.send(.reason, proposal.reason[0..reason_len]);
+    if (is_pin(call)) {
+        var buffer: [16]u8 = undefined;
+        const seconds = try std.fmt.bufPrint(&buffer, "{d}", .{proposal.seconds.?});
+        try agent.send(.interval, seconds);
+    }
     try agent.send(.proposal, proposal.command);
 }
 
@@ -295,7 +327,7 @@ fn think(agent: *const Agent) anyerror!void {
         const call: session_mod.ToolCall = .{
             .id = asked.id,
             .function = .{
-                .name = model.tool_name,
+                .name = if (problem == null) asked.name else model.run_tool_name,
                 // Servers parse saved arguments again, so never save broken JSON.
                 .arguments = if (problem == null) asked.arguments else "{}",
             },
@@ -312,23 +344,53 @@ fn think(agent: *const Agent) anyerror!void {
 fn problem_with(arena: Allocator, call: *const model.Answer.Call) !?[]const u8 {
     assert(call.id.len > 0);
     assert(call.name.len > 0);
-    if (!std.mem.eql(u8, call.name, model.tool_name)) return "[not run: there is no such tool]";
+    const pins = std.mem.eql(u8, call.name, model.pin_tool_name);
+    if (!pins and !std.mem.eql(u8, call.name, model.run_tool_name)) {
+        return "[not run: there is no such tool]";
+    }
     const proposal = read_proposal(arena, call.arguments) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return "[not run: the arguments must be JSON with reason and command]",
     };
-    const command = proposal.command;
+    const script = proposal.command;
     // JSON never spells a string in fewer bytes than it has.
-    assert(command.len < call.arguments.len);
-    if (std.mem.trim(u8, command, " \t\r\n").len == 0) return "[not run: empty command]";
+    assert(script.len < call.arguments.len);
+    if (std.mem.trim(u8, script, " \t\r\n").len == 0) return "[not run: empty command]";
     const too_long = std.fmt.comptimePrint(
         "[not run: a command may have at most {d} bytes and {d} lines]",
         .{ protocol.command_bytes_max, protocol.command_line_count_max },
     );
-    if (command.len > protocol.command_bytes_max) return too_long;
-    const line_count = std.mem.countScalar(u8, command, '\n') + 1;
+    if (script.len > protocol.command_bytes_max) return too_long;
+    const line_count = std.mem.countScalar(u8, script, '\n') + 1;
     if (line_count > protocol.command_line_count_max) return too_long;
-    if (std.mem.findScalar(u8, command, 0) != null) return "[not run: NUL in command]";
+    if (std.mem.findScalar(u8, script, 0) != null) return "[not run: NUL in command]";
+    return if (pins) problem_with_pin(&proposal) else null;
+}
+
+fn problem_with_pin(proposal: *const Proposal) ?[]const u8 {
+    assert(proposal.command.len > 0);
+    const seconds = proposal.seconds orelse return "[not pinned: seconds is missing]";
+    if (seconds < protocol.pin_seconds_min or seconds > protocol.pin_seconds_max) {
+        return std.fmt.comptimePrint("[not pinned: seconds must be from {d} to {d}]", .{
+            protocol.pin_seconds_min, protocol.pin_seconds_max,
+        });
+    }
+    const screen = proposal.screen orelse return "[not pinned: screen is missing]";
+    if (screen.len > protocol.pin_screen_bytes_max) {
+        return std.fmt.comptimePrint("[not pinned: the screen may have at most {d} bytes]", .{
+            protocol.pin_screen_bytes_max,
+        });
+    }
+    if (std.mem.find(u8, screen, "root") == null) return "[not pinned: the screen has no root]";
+    // The values go after the program, where a closing fence would hide them.
+    if (std.mem.find(u8, screen, "```") != null) return "[not pinned: remove the code fence]";
+    // Without a value, or with its name in quotes, the screen would never change.
+    if (std.mem.find(u8, screen, "data.") == null) {
+        return "[not pinned: the screen shows no value, so use data.name, as in Text(data.name)]";
+    }
+    if (std.mem.find(u8, screen, "\"data.") != null) {
+        return "[not pinned: write data.name without quotes, as in Text(data.name)]";
+    }
     return null;
 }
 
@@ -338,154 +400,72 @@ fn read_proposal(arena: Allocator, arguments: []const u8) !Proposal {
     });
 }
 
-const Outcome = enum { exited, stopped, flooded };
+/// Runs the approved command, and pins its screen if that is what was approved.
+fn run_call(agent: *const Agent, call: *const session_mod.ToolCall) !Turn {
+    const proposal = try read_proposal(agent.arena, call.function.arguments);
+    assert(proposal.command.len > 0);
+    assert(proposal.command.len <= protocol.command_bytes_max);
+    try agent.send(.command, proposal.command);
 
-fn run_command(agent: *const Agent, call: *const session_mod.ToolCall) !Outcome {
-    const command = (try read_proposal(agent.arena, call.function.arguments)).command;
-    assert(command.len > 0);
-    assert(command.len <= protocol.command_bytes_max);
-    try agent.send(.command, command);
-    const script = try std.fmt.allocPrint(agent.arena, "exec 2>&1\n{s}", .{command});
-
-    var child = try std.process.spawn(agent.io, .{
-        // BusyBox is setuid root; no-new-privileges keeps a command from using that.
-        .argv = &.{ "/usr/bin/setpriv", "--nnp", "/bin/sh", "-c", script },
-        .cwd = .{ .path = workspace_path },
-        .stdin = .ignore,
-        .stdout = .pipe,
-        .uid = agent_id,
-        .gid = agent_id,
-        .pgid = 0,
-    });
-    const pid = child.id.?;
-    assert(pid > 1);
-    var tail: Tail = .{};
-    const outcome = pump(agent, &tail, child.stdout.?.handle, pid) catch |err| {
-        kill_group(pid);
-        _ = child.wait(agent.io) catch |wait_err| {
-            std.log.err("cannot reap a command: {t}", .{wait_err});
-        };
-        return err;
-    };
-    // The unreaped child still holds the group id, so this cannot hit an unrelated group.
-    kill_group(pid);
-    const term = try child.wait(agent.io);
-
-    const status = try describe(agent.arena, outcome, term, tail.text());
+    const limits = if (is_pin(call)) &pin.limits else &command_limits;
+    var tail: command.Tail = .{};
+    const ended = try command.run(
+        agent.io,
+        agent.arena,
+        proposal.command,
+        limits,
+        agent.stream.socket.handle,
+        &tail,
+        agent,
+        Agent.send_output,
+    );
+    const status = try ended.describe(agent.arena, limits, tail.text());
     const omitted = if (tail.bytes_total > tail.text().len) "[earlier output omitted]\n" else "";
-    const output = try valid_utf8(agent.arena, tail.text());
+    const output = try command.valid_utf8(agent.arena, tail.text());
     const content = try std.mem.concat(agent.arena, u8, &.{ omitted, output, status });
-    try agent.answer_call(call.id, content);
-    if (outcome != .stopped) try agent.send(.output, status);
-    return outcome;
+    if (ended.how == .stopped) {
+        try agent.answer_call(call.id, content);
+        return .ended;
+    }
+    try agent.send(.output, status);
+    if (is_pin(call)) {
+        try finish_pin(agent, call, &proposal, &ended, output, content);
+    } else {
+        try agent.answer_call(call.id, content);
+    }
+    return .ready;
 }
 
-/// How the command ended, on a line of its own after `output`.
-fn describe(
-    arena: Allocator,
-    outcome: Outcome,
-    term: std.process.Child.Term,
+/// Pins the screen once its command has worked. Either way the model sees the output, so it
+/// can propose a better pin when the values are missing or wrong. That takes a new approval.
+fn finish_pin(
+    agent: *const Agent,
+    call: *const session_mod.ToolCall,
+    proposal: *const Proposal,
+    ended: *const command.Ended,
     output: []const u8,
-) ![]const u8 {
-    assert(output.len <= output_bytes_kept);
-    if (outcome == .flooded) assert(output.len > 0);
-    const at_line_start = output.len == 0 or output[output.len - 1] == '\n';
-    const line_break = if (at_line_start) "" else "\n";
-    return switch (outcome) {
-        .stopped => std.fmt.allocPrint(arena, "{s}[stopped by the person]", .{line_break}),
-        .flooded => std.fmt.allocPrint(
-            arena,
-            "{s}[stopped: more than {Bi} of output]",
-            .{ line_break, protocol.output_bytes_max },
-        ),
-        .exited => if (term.success())
-            std.fmt.allocPrint(arena, "{s}[done]", .{line_break})
-        else
-            std.fmt.allocPrint(arena, "{s}[{f}]", .{ line_break, term }),
-    };
-}
-
-/// Keeps the newest output.
-const Tail = struct {
-    /// Twice what is kept, so most appends only copy the new bytes.
-    buffer: [2 * output_bytes_kept]u8 = undefined,
-    bytes_len: u32 = 0,
-    bytes_total: u32 = 0,
-
-    fn append(self: *Tail, bytes: []const u8) void {
-        assert(bytes.len <= output_bytes_kept);
-        assert(self.bytes_len <= self.buffer.len);
-        if (bytes.len > self.buffer.len - self.bytes_len) {
-            const kept = self.text();
-            @memmove(self.buffer[0..kept.len], kept);
-            self.bytes_len = @intCast(kept.len);
-        }
-        assert(bytes.len <= self.buffer.len - self.bytes_len);
-        @memcpy(self.buffer[self.bytes_len..][0..bytes.len], bytes);
-        self.bytes_len += @intCast(bytes.len);
-        self.bytes_total += @intCast(bytes.len);
+    content: []const u8,
+) !void {
+    assert(is_pin(call));
+    assert(ended.how != .stopped);
+    const screen = proposal.screen.?; // `problem_with_pin` checked it and the interval.
+    const problem = if (ended.succeeded())
+        try pin.problem_with(agent.arena, screen, output)
+    else
+        "[not pinned: the command must succeed]";
+    const result = problem orelse "[pinned]";
+    if (problem == null) {
+        const pinned: pin.Pin = .{
+            .command = proposal.command,
+            .seconds = proposal.seconds.?,
+            .screen = screen,
+        };
+        try pinned.save(agent.io, agent.arena, agent.state_dir);
     }
-
-    fn text(self: *const Tail) []const u8 {
-        assert(self.bytes_len <= self.buffer.len);
-        assert(self.bytes_len <= self.bytes_total);
-        return self.buffer[self.bytes_len -| output_bytes_kept..self.bytes_len];
-    }
-};
-
-/// Copies output until the command exits. Watching the process as well as its pipe ends the
-/// command when a background child keeps the pipe open, or when it closes its own stdout.
-fn pump(agent: *const Agent, tail: *Tail, output: posix.fd_t, pid: posix.pid_t) !Outcome {
-    assert(pid > 0);
-    assert(tail.bytes_total == 0);
-    const opened = linux.pidfd_open(pid, 0);
-    if (linux.errno(opened) != .SUCCESS) return error.PidfdOpenFailed;
-    const pidfd: posix.fd_t = @intCast(opened);
-    assert(pidfd != output);
-    defer _ = linux.close(pidfd); // Closing a pidfd has no error to act on.
-
-    var fds = [_]posix.pollfd{
-        .{ .fd = output, .events = posix.POLL.IN, .revents = 0 },
-        .{ .fd = agent.stream.socket.handle, .events = posix.POLL.IN, .revents = 0 },
-        .{ .fd = pidfd, .events = posix.POLL.IN, .revents = 0 },
-    };
-    // Every pass reads output, which is limited, closes the pipe, or returns. A silent command
-    // may run for as long as the person lets it, and they can stop it at any time.
-    while (true) {
-        _ = try posix.poll(&fds, -1);
-        // The shell sends nothing after its request, so any event means it hung up.
-        if (fds[1].revents != 0) return .stopped;
-        if (fds[0].revents & posix.POLL.IN != 0) {
-            var buffer: [output_read_bytes_max]u8 = undefined;
-            const len = try posix.read(output, &buffer);
-            assert(tail.bytes_total <= protocol.output_bytes_max);
-            if (len > protocol.output_bytes_max - tail.bytes_total) return .flooded;
-            tail.append(buffer[0..len]);
-            agent.send(.output, buffer[0..len]) catch |err| {
-                std.log.info("the shell left a running command: {t}", .{err});
-                return .stopped;
-            };
-            continue;
-        }
-        if (fds[0].revents != 0) fds[0].fd = -1;
-        if (fds[2].revents != 0) return .exited;
-    }
-}
-
-fn kill_group(pid: posix.pid_t) void {
-    // Zero or one would signal oozed's own group or every process.
-    assert(pid > 1);
-    posix.kill(-pid, .KILL) catch |err| switch (err) {
-        error.ProcessNotFound => {},
-        else => std.log.err("cannot stop a command: {t}", .{err}),
-    };
-}
-
-/// Command output is arbitrary bytes; this replaces invalid UTF-8 with U+FFFD.
-fn valid_utf8(arena: Allocator, bytes: []const u8) ![]const u8 {
-    const text = try std.fmt.allocPrint(arena, "{f}", .{std.unicode.fmtUtf8(bytes)});
-    assert(std.unicode.utf8ValidateSlice(text));
-    return text;
+    const answer = try std.mem.concat(agent.arena, u8, &.{ content, "\n", result });
+    try agent.answer_call(call.id, answer);
+    try agent.send(.output, answer[content.len..]);
+    if (problem == null) try agent.send(.pinned, result);
 }
 
 // Goal: only a command the person can read in full reaches them. Method: try each limit
@@ -509,7 +489,7 @@ test "a call becomes a proposal only within its limits" {
         const proposal: Proposal = .{ .reason = "why", .command = case.command };
         const problem = try problem_with(arena.allocator(), &.{
             .id = "a",
-            .name = model.tool_name,
+            .name = model.run_tool_name,
             .arguments = try std.fmt.allocPrint(arena.allocator(), "{f}", .{
                 std.json.fmt(proposal, .{}),
             }),
@@ -524,12 +504,50 @@ test "a call with a wrong name or broken arguments is refused" {
     const good = "{\"reason\":\"a\",\"command\":\"b\"}";
     const calls = [_]model.Answer.Call{
         .{ .id = "a", .name = "other", .arguments = good },
-        .{ .id = "a", .name = model.tool_name, .arguments = good[0 .. good.len - 1] },
-        .{ .id = "a", .name = model.tool_name, .arguments = "{\"command\":\"b\"}" },
-        .{ .id = "a", .name = model.tool_name, .arguments = "" },
+        .{ .id = "a", .name = model.run_tool_name, .arguments = good[0 .. good.len - 1] },
+        .{ .id = "a", .name = model.run_tool_name, .arguments = "{\"command\":\"b\"}" },
+        .{ .id = "a", .name = model.run_tool_name, .arguments = "" },
     };
     for (&calls) |*call| {
         try std.testing.expect(try problem_with(arena.allocator(), call) != null);
+    }
+}
+
+// Goal: only a pin that can work reaches the person. Method: try each limit of the interval
+// and the screen exactly and one past it, and leave each part out.
+test "a pin becomes a proposal only within its limits" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const root = "root = Stack([Text(data.a)])";
+    const padding: [protocol.pin_screen_bytes_max - root.len]u8 = @splat(' ');
+    const cases = [_]struct { seconds: ?u32, screen: ?[]const u8, ok: bool }{
+        .{ .seconds = protocol.pin_seconds_min, .screen = root, .ok = true },
+        .{ .seconds = protocol.pin_seconds_min - 1, .screen = root, .ok = false },
+        .{ .seconds = protocol.pin_seconds_max, .screen = root ++ padding, .ok = true },
+        .{ .seconds = protocol.pin_seconds_max + 1, .screen = root, .ok = false },
+        .{ .seconds = 5, .screen = root ++ padding ++ " ", .ok = false },
+        .{ .seconds = null, .screen = root, .ok = false },
+        .{ .seconds = 5, .screen = null, .ok = false },
+        .{ .seconds = 5, .screen = "title = 1", .ok = false },
+        .{ .seconds = 5, .screen = "root = Stack([Text(\"a\")])", .ok = false },
+        .{ .seconds = 5, .screen = root ++ "\na = Text(\"data.a\")", .ok = false },
+        .{ .seconds = 5, .screen = "```\n" ++ root ++ "\n```", .ok = false },
+    };
+    for (cases) |case| {
+        const proposal: Proposal = .{
+            .reason = "why",
+            .command = "echo a=1",
+            .seconds = case.seconds,
+            .screen = case.screen,
+        };
+        const problem = try problem_with(arena.allocator(), &.{
+            .id = "a",
+            .name = model.pin_tool_name,
+            .arguments = try std.fmt.allocPrint(arena.allocator(), "{f}", .{
+                std.json.fmt(proposal, .{ .emit_null_optional_fields = false }),
+            }),
+        });
+        try std.testing.expectEqual(case.ok, problem == null);
     }
 }
 
@@ -539,7 +557,7 @@ test "asking again closes a request that got no answer" {
     const io = std.testing.io;
     const call: session_mod.ToolCall = .{
         .id = "a",
-        .function = .{ .name = model.tool_name, .arguments = "{}" },
+        .function = .{ .name = model.run_tool_name, .arguments = "{}" },
     };
     const output: session_mod.Message = .{ .role = .tool, .tool_call_id = "a", .content = "ok" };
     const cases = [_]struct { rest: []const session_mod.Message, closing: ?[]const u8 }{
@@ -565,6 +583,7 @@ test "asking again closes a request that got no answer" {
             .io = io,
             .arena = arena.allocator(),
             .session = &session,
+            .state_dir = tmp.dir,
             .model_url = null,
             .stream = undefined, // Recording a request sends nothing.
         };
@@ -593,7 +612,7 @@ test "asking for something new works after a task that was too long" {
     const half: [session_mod.window_bytes_max / 2]u8 = @splat('a');
     const call: session_mod.ToolCall = .{
         .id = "a",
-        .function = .{ .name = model.tool_name, .arguments = "{}" },
+        .function = .{ .name = model.run_tool_name, .arguments = "{}" },
     };
     const endings = [_]session_mod.Message{
         .{ .role = .assistant, .content = "done" },
@@ -611,6 +630,7 @@ test "asking for something new works after a task that was too long" {
             .io = io,
             .arena = arena.allocator(),
             .session = &session,
+            .state_dir = tmp.dir,
             .model_url = null,
             .stream = undefined, // Recording a request sends nothing.
         };
@@ -626,26 +646,9 @@ test "asking for something new works after a task that was too long" {
     }
 }
 
-// Goal: the kept output is always the newest bytes, in order. Method: append numbered bytes
-// in chunks that do not divide the buffer, and compare with the full history.
-test "the tail is the end of everything appended" {
-    var history: [5 * output_bytes_kept]u8 = undefined;
-    for (&history, 0..) |*byte, index| byte.* = @truncate(index *% 31 +% index / 256);
-    for ([_]u32{ 1, 1000, 4096, output_bytes_kept }) |chunk_bytes| {
-        var tail: Tail = .{};
-        var offset: u32 = 0;
-        while (offset < history.len) {
-            const len = @min(chunk_bytes, history.len - offset);
-            tail.append(history[offset..][0..len]);
-            offset += @intCast(len);
-            const expected = history[offset -| output_bytes_kept..offset];
-            try std.testing.expectEqualSlices(u8, expected, tail.text());
-        }
-        try std.testing.expectEqual(history.len, tail.bytes_total);
-    }
-}
-
 test {
+    _ = command;
+    _ = pin;
     _ = protocol;
     _ = session_mod;
     _ = model;

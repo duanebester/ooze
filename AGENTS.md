@@ -3,7 +3,8 @@
 Ooze is a small Linux image that boots into an agent. See README.md for what it does.
 
 - `app/src/oozed.zig` runs the agent loop as root, with `model.zig` (the HTTP request) and
-  `session.zig` (the saved conversation).
+  `session.zig` (the saved conversation). `command.zig` runs approved commands, and `pin.zig` keeps
+  the pinned screen up to date on its own thread.
 - `app/src/shell.zig` draws the screen with Gooey. It holds no saved state.
 - `app/src/protocol.zig` is everything the two agree on.
 - `buildroot/` assembles the image. `app/build.zig.zon` and `buildroot/package/gooey/` pin the same
@@ -17,8 +18,12 @@ Ooze is a small Linux image that boots into an agent. See README.md for what it 
 
 ## Security rules
 
-- Only root can reach oozed's socket and the saved conversation. Commands run as `agent`.
+- Only root can reach oozed's sockets, the saved conversation and the saved pin. Commands run as
+  `agent`.
 - No command runs before the person approves it, and the panel shows exactly what will run.
+- Approving a pin approves repeating that exact command, and the panel says so. Any other command
+  needs a new approval.
+- A command's output reaches a pinned screen only as quoted text or a plain number.
 - The shell draws the approval panel itself, outside the model's answer.
 
 ## Style
@@ -50,7 +55,7 @@ then developer experience. The rules that come up most here:
 - `std.Io` allocates two small tasks and one argument list per request, and has no way to reserve
   them. See the top of `oozed.zig`.
 - An approved command has no time limit, because the person can always stop it. Its output is
-  limited.
+  limited. A pinned command has a time limit, because nobody watches it.
 - `src/prompt.md` is model input, so its lines are not wrapped.
 - `mock-model.py` is Python, and `build.sh`, `run.sh` and `model.sh` are shell scripts, where
   Gooey prefers Zig.

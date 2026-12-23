@@ -3,6 +3,8 @@
 
 What you ask decides what it does:
   run <command>   proposes that command, then shows the last line of its output
+  pin             pins a system monitor that updates every 2 seconds
+  pin broken      pins a screen whose command does not print what it uses
   plain           answers in Markdown instead of OpenUI
   bad             proposes a command with broken arguments, then recovers
   slow            says nothing for a minute
@@ -24,6 +26,23 @@ disk = Stack([Tag("Low", "red"), Text("Disk space")], "row")
 more = Button("Show uptime", @ToAssistant("run uptime"))"""
 
 
+MONITOR_COMMAND = r"""echo "time=$(date +%T)"
+awk '{print "load=" $1}' /proc/loadavg
+awk '/^MemTotal/{t=$2} /^MemAvailable/{a=$2} END{printf "used=%d\nfree=%d\n",
+  (t-a)/1024, a/1024}' /proc/meminfo
+df -m / | awk 'NR==2{print "disk=" $3}'"""
+
+MONITOR_SCREEN = """root = Stack([title, top, card, more])
+title = Text("System monitor", "heading")
+top = Stack([load, used, free], "row")
+load = Metric("Load", data.load)
+used = Metric("Used (MB)", data.used)
+free = Metric("Free (MB)", data.free)
+card = Card("Disk", [disk, Text("Checked at " + data.time)])
+disk = Metric("Used (MB)", data.disk)
+more = Button("Show uptime", @ToAssistant("run uptime"))"""
+
+
 def answer(messages):
     """Returns the text and the tool arguments; one of them is None."""
     last = messages[-1]
@@ -34,6 +53,10 @@ def answer(messages):
         return f'root = Stack([Text({line}, "heading"), Card("Output", [Text({output})])])', None
     if asked.startswith("run "):
         return None, json.dumps({"reason": "You asked for it.", "command": asked[4:]})
+    if asked.startswith("pin"):
+        command = "echo load=1" if asked == "pin broken" else MONITOR_COMMAND
+        return None, json.dumps({"reason": "You asked for a monitor.", "command": command,
+                                 "seconds": 2, "screen": MONITOR_SCREEN})
     if asked == "bad":
         fixed = json.dumps({"reason": "Second try.", "command": "echo recovered"})
         return None, fixed if last["role"] == "tool" else '{"command": "echo'
@@ -53,7 +76,8 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         if arguments is not None:
             call = {"index": 0, "id": f"call_{len(request['messages'])}", "type": "function"}
-            call["function"] = {"name": "run_command", "arguments": ""}
+            name = "pin_screen" if "screen" in arguments else "run_command"
+            call["function"] = {"name": name, "arguments": ""}
             self.event({"tool_calls": [call]})
         for start in range(0, len(text or arguments), 12):
             chunk = (text or arguments)[start:start + 12]

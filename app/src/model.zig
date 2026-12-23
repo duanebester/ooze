@@ -6,10 +6,11 @@ const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const assert = std.debug.assert;
 
-pub const tool_name = "run_command";
+pub const run_tool_name = "run_command";
+pub const pin_tool_name = "pin_screen";
 const system_prompt = @embedFile("prompt.md");
 const answer_tokens_max: u32 = 8192;
-const arguments_bytes_max: u32 = 8 * 1024;
+const arguments_bytes_max: u32 = 32 * 1024;
 const id_bytes_max: u32 = 128;
 const name_bytes_max: u32 = 128;
 /// One line of the stream.
@@ -23,7 +24,8 @@ const line_count_max: u32 = 16 * answer_tokens_max;
 const body_overhead_bytes_max: u32 = 16 * 1024;
 
 comptime {
-    assert(tool_name.len <= name_bytes_max);
+    assert(run_tool_name.len <= name_bytes_max);
+    assert(pin_tool_name.len <= name_bytes_max);
     // A command of the longest size fits its JSON even when every byte needs an escape.
     assert(protocol.command_bytes_max * "\\u0000".len <= arguments_bytes_max);
     // One event can carry a whole answer.
@@ -37,12 +39,17 @@ const tools = [_]struct {
         description: []const u8,
         parameters: struct {
             type: []const u8 = "object",
-            properties: struct { reason: Property, command: Property },
+            properties: struct {
+                reason: Property,
+                command: Property,
+                seconds: ?Property = null,
+                screen: ?Property = null,
+            },
             required: []const []const u8,
         },
     },
-}{.{ .function = .{
-    .name = tool_name,
+}{ .{ .function = .{
+    .name = run_tool_name,
     .description = "Run a shell command on the device after the person approves it. " ++
         "Returns its output and how it ended.",
     .parameters = .{
@@ -52,7 +59,25 @@ const tools = [_]struct {
         },
         .required = &.{ "reason", "command" },
     },
-} }};
+} }, .{ .function = .{
+    .name = pin_tool_name,
+    .description = "Pin a live screen after the person approves it. Ooze repeats the command " ++
+        "and updates the screen with the values it prints. It replaces the pinned screen.",
+    .parameters = .{
+        .properties = .{
+            .reason = .{ .description = "One short sentence telling the person why." },
+            .command = .{ .description = "A command that prints one name=value per line." },
+            .seconds = .{
+                .type = "integer",
+                .description = std.fmt.comptimePrint("Seconds between updates, {d} to {d}.", .{
+                    protocol.pin_seconds_min, protocol.pin_seconds_max,
+                }),
+            },
+            .screen = .{ .description = "The OpenUI Lang program. Values are data.name." },
+        },
+        .required = &.{ "reason", "command", "seconds", "screen" },
+    },
+} } };
 
 const Property = struct { type: []const u8 = "string", description: []const u8 };
 
@@ -126,7 +151,7 @@ fn encode_body(arena: Allocator, messages: []const u8) ![]u8 {
     try writer.print("{{\"model\":\"default\",\"stream\":true,\"parallel_tool_calls\":false," ++
         "\"max_tokens\":{d},\"tools\":{f},\"messages\":[{{\"role\":\"system\",\"content\":{f}}}", .{
         answer_tokens_max,
-        std.json.fmt(tools, .{}),
+        std.json.fmt(tools, .{ .emit_null_optional_fields = false }),
         std.json.fmt(system_prompt, .{}),
     });
     var lines = std.mem.tokenizeScalar(u8, messages, '\n');
