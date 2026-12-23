@@ -1,0 +1,33 @@
+Draw a cursor for a tablet that also reports touch
+
+Since QEMU 8.1 its tablet reports BTN_TOUCH, so it was taken for a touchscreen: no cursor was
+drawn and motion without a button was dropped.
+
+--- a/src/platform/fbdev/evdev.zig
++++ b/src/platform/fbdev/evdev.zig
+@@ -35,6 +35,7 @@
+ const BTN_LEFT: u16 = 0x110;
+ const BTN_RIGHT: u16 = 0x111;
+ const BTN_MIDDLE: u16 = 0x112;
++const BTN_TOOL_FINGER: u16 = 0x145;
+ const BTN_TOUCH: u16 = 0x14a;
+ const BTN_MISC: u16 = 0x100;
+ 
+@@ -468,12 +469,15 @@
+     if (hasBit(&types, EV_ABS)) _ = queryBits(fd, EV_ABS, &absolute);
+ 
+     const has_axes = hasBit(&absolute, ABS_X) and hasBit(&absolute, ABS_Y);
++    // Since QEMU 8.1 its tablet reports touch as well as mouse buttons, and it still needs a
++    // cursor. A touchpad reports both too, but also a finger.
++    const has_mouse = hasBit(&keys, BTN_LEFT) and !hasBit(&keys, BTN_TOOL_FINGER);
+     return .{
+         .keyboard = hasBit(&keys, @intCast(evdev_keys.KEY_A)) and
+             hasBit(&keys, @intCast(evdev_keys.KEY_Z)),
+         .relative_pointer = hasBit(&relative, REL_X) and hasBit(&relative, REL_Y),
+-        .absolute_pointer = has_axes and !hasBit(&keys, BTN_TOUCH) and hasBit(&keys, BTN_LEFT),
+-        .touch = has_axes and hasBit(&keys, BTN_TOUCH),
++        .absolute_pointer = has_axes and has_mouse,
++        .touch = has_axes and hasBit(&keys, BTN_TOUCH) and !has_mouse,
+     };
+ }
+ 
