@@ -1,26 +1,48 @@
-# ooze
+# Ooze
 
-A small Linux image that boots straight into an AI agent. The screen is a native
-[Gooey](https://github.com/duanebester/gooey) app, and the agent runs shell commands only after
-you approve them.
+A tiny Linux distro that boots straight into an AI agent. It has no desktop and no browser. You
+ask for something, the agent proposes a shell command, and nothing runs until you approve it. The
+model designs each answer's interface, and Ooze draws it with native controls.
 
-- `ooze-shell` draws the screen, including the model's answers and the approval panel.
-- `oozed` asks the model, saves the conversation and runs approved commands as the unprivileged
-  `agent` user.
-- Buildroot supplies the rest: Linux, BusyBox, glibc and fonts.
+![A slime containment dashboard that Qwen4 generated in Ooze](docs/screenshot.png)
 
-It runs in QEMU on ARM64. It does not support real hardware yet.
+*Qwen4 generated this screen from the prompt at the top. The lab and its data are made up.*
+
+## What it is made of
+
+- **Linux 6.18.7**, the standard kernel with a small config of our own.
+- **BusyBox, glibc and fonts**, assembled into an image by [Buildroot](https://buildroot.org).
+- **`ooze-shell`**, written in Zig with [Gooey](https://github.com/duanebester/gooey). It draws
+  the whole screen, including the approval panel, which the model cannot draw over or press.
+- **`oozed`**, written in Zig. It asks the model, saves the conversation, and runs approved
+  commands as `agent`, a user without root access.
+
+The kernel is about 10 MB and the files on disk are about 11 MB. **The model is not included.** It
+runs on another machine, or on the computer that hosts the virtual machine.
+
+## Status
+
+Ooze is an early experiment. It runs only in QEMU, as a 64-bit ARM virtual machine, and does not
+support real hardware yet. It works with OpenAI-compatible model servers over plain HTTP without
+an API key, so hosted services such as OpenAI do not work yet.
 
 ## Run it
 
-You need Docker to build and `qemu-system-aarch64` to boot.
+You need Docker to build the image and QEMU to boot it. On a Mac, `brew install qemu` provides
+QEMU.
 
 ```sh
 ./build.sh          # Writes out/Image and out/rootfs.ext4. The first build is slow.
-./mock-model.py     # A scripted model for testing. Leave it running.
-./run.sh            # In another terminal.
+./mock-model.py     # A scripted stand-in for a model. Leave it running.
+./run.sh            # Run this in another terminal. It opens Ooze in a window.
 ```
 
-`./model.sh` serves a real local model instead of the mock. To use another OpenAI-compatible
-server, set `MODEL_URL` when you run `./run.sh`. The server must accept plain HTTP without an API
-key.
+The mock gives fixed answers: `run uptime` proposes that command, and most other messages show a
+sample screen. For real answers, use a model server instead:
+
+- `./model.sh` serves Qwen4 35B on port 8001. It expects Unsloth's `llama-server` and the model to
+  be downloaded already, and it needs about 60 GB of memory.
+- `MODEL_URL=http://host:port/v1 ./run.sh` uses any other compatible server.
+
+On a Mac, the window is drawn at twice the resolution for Retina screens. If it is too big, use
+`SCALE=1 ./run.sh`. Your conversation is kept between runs, but `./build.sh` erases it.
