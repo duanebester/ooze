@@ -25,6 +25,9 @@ const command_line_count_short_max: u32 = 3;
 
 const Budget = openui.Budget(blk: {
     var value = gooey.ResourceLimits.small;
+    // A 1280x800 screen drawn at twice the detail, as run.sh does on a Mac.
+    value.window.framebuffer_width_max = 2560;
+    value.window.framebuffer_height_max = 1600;
     value.paint.glyph_count_frame_max = 8 * 1024;
     value.text.input.bytes_max = protocol.ask_bytes_max;
     break :blk value;
